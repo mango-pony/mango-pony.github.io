@@ -1,0 +1,346 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>MHD Dynamo</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden}canvas{display:block;width:100vw;height:100vh}
+body{font:13px system-ui,sans-serif;color:#ddd;color-scheme:dark}
+[hidden]{display:none!important}
+#side{position:fixed;top:0;right:0;bottom:0;display:flex;flex-direction:column;align-items:flex-end;gap:8px;padding:8px;pointer-events:none}
+#panel,#help{pointer-events:auto;background:#111c;border:1px solid #333;border-radius:8px;padding:10px 12px;box-sizing:border-box;width:290px}
+#panel{min-height:0;overflow:auto}#help{margin-top:auto;flex:none;line-height:1.8}
+.row{margin-bottom:10px}.top{display:flex;justify-content:space-between;align-items:center}
+.live{color:#9cd2ff}.restart{color:#ff9c9c}.row small{display:block;color:#888}
+input[type=range],.wide{width:100%;box-sizing:border-box}input[type=number]{width:90px}
+input,select,button{font:inherit}button.pending{background:#733}
+#sw{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0}#sw span{display:flex}#sw input{width:32px;height:24px;padding:0}#sw button{padding:0 4px}
+kbd{border:1px solid #888;border-radius:4px;padding:0 6px;font:inherit}
+#toast{position:fixed;top:32px;left:50%;transform:translateX(-50%);background:#000c;border:1px solid #444;border-radius:24px;padding:12px 24px;font-size:15px;white-space:nowrap;pointer-events:none}
+</style></head>
+<body><canvas id="c"></canvas>
+<div id="toast" hidden>Press <kbd>H</kbd> for hints</div>
+<div id="side"><div id="panel" hidden></div><div id="help" hidden>
+<kbd>H</kbd> hints<br><kbd>P</kbd> parameters<br><kbd>R</kbd> soft restart<br>Mouse move: stir fluid<br>Hold button: stir harder<br>Wheel: switch palette<br>Red values require a soft restart
+</div></div>
+<script>
+const cvs=document.getElementById('c'),gl=cvs.getContext('webgl2',{alpha:false,antialias:false,depth:false,stencil:false,powerPreference:'high-performance'});
+if(!gl)throw Error('webgl2');gl.getExtension('EXT_color_buffer_float');
+const maxT=gl.getParameter(gl.MAX_TEXTURE_SIZE),maxL=gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS);
+const SPEC=[
+['NS',2000,1,Math.min(16384,maxT),1,1,true,'Field lines'], // field line count
+['SS',128,2,Math.min(2048,maxL),1,2,true,'Points per field line'], // field line length
+['G',256,8,Math.min(2048,maxT),1,0,true,'Grid cells per side'], // simulation grid resolution
+['NP',30000,0,2e6,1,100,true,'Tracer particles'], // tracer particle count
+['NU',.0001,0,.01,0,1e-7,false,'Viscosity, thickens the fluid'], // kinematic viscosity
+['ETA',.00005,0,.01,0,1e-7,false,'Magnetic diffusivity, smooths field'], // magnetic diffusivity
+['SIG',10000,0,1e6,0,1,false,'Conductivity, field pushes fluid'], // Lorentz force strength
+['SUB',4,1,32,1,0,false,'Physics substeps per frame'], // physics substeps per frame
+['PIT',20,0,200,1,0,false,'Pressure solver iterations'], // Jacobi pressure iterations
+['DIT',40,0,200,1,0,false,'Max diffusion solver iterations'], // implicit diffusion iteration cap
+['SPLAT_CELLS',12,1,128,1,0,false,'Mouse brush radius, cells'], // brush radius
+['SPLAT_F',50,0,500,1,0,false,'Mouse force'], // mouse velocity gain
+['DOWN_BOOST',3,0,20,.1,0,false,'Force multiplier while held'], // held button gain
+['LINES_ONLY',false,0,1,1,0,false,'Show field lines only'], // hides glow and tracers
+];
+const SLIDER_RES=1000; // log slider positions
+const DIFF_TOL=.01; // diffusion solver error target
+const LINE_CELLS=1.5; // field line step in cells
+const C=Object.fromEntries(SPEC.map(p=>[p[0],p[1]])),A={};
+const SMOOTH_RATE=22; // mouse smoothing response, 1/s
+const ACT_EPS=1e-5; // smallest motion that splats
+const DT_MIN=.001; // shortest frame step, seconds
+const DT_MAX=.033; // longest frame step, seconds
+const MS_PER_S=1000; // milliseconds per second
+const DPR_MAX=1.5; // pixel ratio cap for speed
+const BLOOM_DIV=2; // bloom resolution divisor
+const PAL_EASE=.06; // palette crossfade fraction per frame
+const WHEEL_MS=250; // palette switch cooldown, ms
+const STOPS=12; // color stops per palette
+const RGB=3; // channels per color
+const RGBA=4; // channels per texel
+const XY=2; // coordinates per particle
+const HEX=16; // radix of color strings
+const BYTE_MAX=255; // largest 8-bit channel value
+const TRI=3; // vertices of fullscreen triangle
+const INTS={
+STOPS, // color stops per palette
+BLUR_RADIUS:4, // blur taps on each side
+};
+const FLOATS={
+HASH_X:127.1, // noise hash x multiplier
+HASH_Y:311.7, // noise hash y multiplier
+HASH_SCALE:43758.5453, // noise hash amplifier
+HASH_SHIFT:17.3, // offset decorrelating second noise
+U_NOISE:.2, // initial velocity noise amplitude
+B_NOISE:.001, // initial magnetic noise amplitude
+B_MEAN:1, // initial vertical magnetic field
+MAX_U:3, // velocity clamp for stability
+MAX_B:8, // magnetic field clamp
+MAX_FORCE:.5, // Lorentz force clamp
+MIN_B:1e-4, // weakest field still traced
+DIM_B:.3, // field strength drawn dimmest
+FULL_B:.5, // field strength drawn fully bright
+DIM_LEVEL:.2, // brightness of weak field
+J_GAIN:2, // current density display gain
+J_ALPHA:.25, // current glow peak brightness
+BAND_X:.9, // color bands x slope
+BAND_Y:.5, // color bands y slope
+WAVE1_AMP:.08, // first color wave amplitude
+WAVE1_FREQ:9, // first color wave frequency
+WAVE1_SPEED:.6, // first color wave speed
+WAVE2_AMP:.05, // second color wave amplitude
+WAVE2_FREQ:7, // second color wave frequency
+WAVE2_SPEED:.4, // second color wave speed
+BAND_DRIFT:.03, // color band scroll speed
+BAND_DENSITY:4, // color stops per band unit
+BLOOM_CUT:.1, // brightness threshold for bloom
+BLUR_SIGMA:2, // Gaussian blur width, taps
+BLUR_SPREAD:2, // texels between blur taps
+BLOOM_GAIN:.6, // bloom mix strength
+TONEMAP:.5, // highlight compression strength
+VIGNETTE:.3, // edge darkening strength
+POINT_SIZE:1.5, // tracer diameter in pixels
+TRACER_R:.13, // tracer color red
+TRACER_G:.14, // tracer color green
+TRACER_B:.2, // tracer color blue
+MIN_PEAK:.001, // avoids divide by zero
+LINE_BASE:.16, // minimum field line brightness
+LINE_GAIN:.5, // extra brightness from field
+LINE_GAMMA:.5, // field brightness curve exponent
+};
+const GLSL_PAL=`uniform float t;uniform vec3 k[STOPS];
+vec3 ramp(vec2 p){float s=mod((p.x*BAND_X+p.y*BAND_Y+WAVE1_AMP*sin(p.y*WAVE1_FREQ+t*WAVE1_SPEED)+WAVE2_AMP*sin(p.x*WAVE2_FREQ-t*WAVE2_SPEED)-t*BAND_DRIFT)*BAND_DENSITY,float(STOPS));
+int i=int(s);return mix(k[i%STOPS],k[(i+1)%STOPS],smoothstep(0.,1.,fract(s)));}`;
+const VS=`#version 300 es
+out vec2 uv;void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=p;gl_Position=vec4(p*2.-1.,0,1);}`;
+const FS_INIT=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform int mode;
+float h(vec2 p){return fract(sin(dot(p,vec2(HASH_X,HASH_Y)))*HASH_SCALE);}
+void main(){float a=h(gl_FragCoord.xy)-.5,b=h(gl_FragCoord.xy+HASH_SHIFT)-.5;o=vec4(mode==0?U_NOISE*vec2(a,b):vec2(B_NOISE*a,B_MEAN+B_NOISE*b),0,1);}`;
+const FS_SPLAT=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D uT;uniform vec2 pt,del;uniform float r,asp;
+void main(){vec2 d=uv-pt;d.x*=asp;vec2 v=texture(uT,uv).xy+del*exp(-dot(d,d)/(r*r));o=vec4(v,0,1);}`;
+const FS_VEL=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D uT,bT,jT;uniform float dt,lorentz;
+vec2 U(vec2 p){return texture(uT,p).xy;}vec2 B(vec2 p){return texture(bT,p).xy;}
+void main(){vec2 u=U(uv);if(length(u)>MAX_U)u=normalize(u)*MAX_U;vec2 x=uv-u*dt;vec2 ua=U(x);
+vec2 b=B(uv);float J=texture(jT,uv).r;vec2 F=lorentz*J*vec2(-b.y,b.x);if(length(F)>MAX_FORCE)F=normalize(F)*MAX_FORCE;
+vec2 un=ua+dt*F;if(length(un)>MAX_U)un=normalize(un)*MAX_U;o=vec4(un,0,1);}`;
+const FS_DIFF=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D xT,sT;uniform float a;
+vec2 X(vec2 d){return texture(xT,uv+d).xy;}
+void main(){vec2 n=X(vec2(TEXEL,0))+X(vec2(-TEXEL,0))+X(vec2(0,TEXEL))+X(vec2(0,-TEXEL));o=vec4((texture(sT,uv).xy+a*n)/(1.+4.*a),0,1);}`;
+const FS_DIV=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D uT;
+void main(){vec2 r=texture(uT,uv+vec2(TEXEL,0)).xy,l=texture(uT,uv-vec2(TEXEL,0)).xy,u=texture(uT,uv+vec2(0,TEXEL)).xy,d=texture(uT,uv-vec2(0,TEXEL)).xy;o=vec4(.5*((r.x-l.x)+(u.y-d.y)),0,0,1);}`;
+const FS_P=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D pT,dT;
+void main(){float l=texture(pT,uv-vec2(TEXEL,0)).x,r=texture(pT,uv+vec2(TEXEL,0)).x,b=texture(pT,uv-vec2(0,TEXEL)).x,t=texture(pT,uv+vec2(0,TEXEL)).x;o=vec4((l+r+b+t-texture(dT,uv).x)*.25,0,0,1);}`;
+const FS_GRAD=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D uT,pT;
+void main(){vec2 u=texture(uT,uv).xy;float r=texture(pT,uv+vec2(TEXEL,0)).x,l=texture(pT,uv-vec2(TEXEL,0)).x,t=texture(pT,uv+vec2(0,TEXEL)).x,b=texture(pT,uv-vec2(0,TEXEL)).x;
+u-=.5*vec2(r-l,t-b);if(length(u)>MAX_U)u=normalize(u)*MAX_U;o=vec4(u,0,1);}`;
+const FS_IND=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D uT,bT;
+void main(){vec2 r=texture(uT,uv+vec2(TEXEL,0)).xy,l=texture(uT,uv-vec2(TEXEL,0)).xy,t=texture(uT,uv+vec2(0,TEXEL)).xy,d=texture(uT,uv-vec2(0,TEXEL)).xy;
+vec2 dx=(r-l)*HALF_G,dy=(t-d)*HALF_G,B=texture(bT,uv).xy;o=vec4(B.x*dx+B.y*dy,0,1);}`;
+const FS_B=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D bT,uT,iT;uniform float dt;
+void main(){vec2 u=texture(uT,uv).xy,x=uv-u*dt,b=texture(bT,x).xy,ind=texture(iT,x).xy;
+vec2 bn=b+dt*ind;if(length(bn)>MAX_B)bn=normalize(bn)*MAX_B;o=vec4(bn,0,1);}`;
+const FS_J=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D bT;
+void main(){float yr=texture(bT,uv+vec2(TEXEL,0)).y,yl=texture(bT,uv-vec2(TEXEL,0)).y,xu=texture(bT,uv+vec2(0,TEXEL)).x,xd=texture(bT,uv-vec2(0,TEXEL)).x;o=vec4(HALF_G*(yr-yl-xu+xd),0,0,1);}`;
+const FS_JSHOW=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D jT;
+${GLSL_PAL}
+void main(){float a=J_ALPHA*min(abs(texture(jT,uv).r)*J_GAIN,1.);o=vec4(ramp(uv)*a,1.);}`;
+const FS_BRIGHT=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D sT;
+void main(){o=vec4(max(texture(sT,uv).rgb-BLOOM_CUT,0.),1.);}`;
+const FS_BLUR=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D sT;uniform vec2 dir;
+void main(){vec3 c=vec3(0.);float w=0.;for(int i=-BLUR_RADIUS;i<=BLUR_RADIUS;i++){float f=float(i),g=exp(-f*f/(2.*BLUR_SIGMA*BLUR_SIGMA));c+=texture(sT,uv+dir*f*BLUR_SPREAD).rgb*g;w+=g;}o=vec4(c/w,1.);}`;
+const FS_COMP=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D sT,bT;
+void main(){vec3 c=texture(sT,uv).rgb+BLOOM_GAIN*texture(bT,uv).rgb;vec2 q=uv*2.-1.;c/=1.+TONEMAP*max(c.r,max(c.g,c.b));c*=1.-VIGNETTE*dot(q,q);o=vec4(max(c,0.),1.);}`;
+const VS_PT=`#version 300 es
+layout(location=0) in vec2 p;void main(){gl_Position=vec4(p*2.-1.,0,1);gl_PointSize=POINT_SIZE;}`;
+const FS_PT=`#version 300 es
+precision highp float;out vec4 o;void main(){o=vec4(TRACER_R,TRACER_G,TRACER_B,1.);}`;
+const VS_PADV=`#version 300 es
+layout(location=0) in vec2 p;uniform highp sampler2D uT;uniform float dt;out vec2 vP;
+void main(){vP=fract(p+texture(uT,p).xy*dt);gl_Position=vec4(0.);}`;
+const FS_FLOW=`#version 300 es
+precision highp float;uniform highp sampler2D sT,bT;layout(location=0) out vec4 oS;layout(location=1) out vec4 oH;
+vec2 dir(vec2 p){vec2 b=texture(bT,p).xy;float m=length(b);return m>MIN_B?b/m:vec2(0.);}
+float br(float m){return mix(DIM_LEVEL,1.,clamp((m-DIM_B)/(FULL_B-DIM_B),0.,1.));}
+void main(){vec2 p=texelFetch(sT,ivec2(gl_FragCoord.xy),0).xy;
+vec2 k1=dir(p),k2=dir(p+.5*LINE_STEP*k1),k3=dir(p+.5*LINE_STEP*k2),k4=dir(p+LINE_STEP*k3);
+vec2 np=p+LINE_STEP/6.*(k1+2.*k2+2.*k3+k4);
+oS=vec4(np,0.,1.);oH=vec4(np,br(length(texture(bT,np).xy)),1.);}`;
+const VS_LINE=`#version 300 es
+uniform highp sampler2DArray hT;out float vb;out vec2 q;
+void main(){vec4 p=texelFetch(hT,ivec3(gl_InstanceID,0,gl_VertexID),0);q=p.xy;vb=p.z;gl_Position=vec4(q*2.-1.,0,1);}`;
+const FS_LINE=`#version 300 es
+precision highp float;in float vb;in vec2 q;out vec4 o;
+${GLSL_PAL}
+void main(){vec3 c=ramp(q);c/=max(MIN_PEAK,max(c.r,max(c.g,c.b)));
+o=vec4(c*(LINE_BASE+LINE_GAIN*pow(clamp(vb,0.,1.),LINE_GAMMA)),1.);}`;
+let HEAD='';
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s.replace('\n','\n'+HEAD));gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(o));return o;}
+const free=[],own=(o,d)=>(free.push(()=>gl[d](o)),o);
+function lp(v,f,tf){const p=gl.createProgram();for(const o of [sh(gl.VERTEX_SHADER,v),sh(gl.FRAGMENT_SHADER,f)]){gl.attachShader(p,o);gl.deleteShader(o);}if(tf)gl.transformFeedbackVaryings(p,tf,gl.INTERLEAVED_ATTRIBS);gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));return own(p,'deleteProgram');}
+const L=(p,n)=>gl.getUniformLocation(p,n),U1=(p,n,v)=>gl.uniform1f(L(p,n),v),U2=(p,n,a,b)=>gl.uniform2f(L(p,n),a,b),UI=(p,n,v)=>gl.uniform1i(L(p,n),v);
+function tx(i,t){gl.activeTexture(gl.TEXTURE0+i);gl.bindTexture(gl.TEXTURE_2D,t);}
+function blit(p,f){gl.useProgram(p);gl.bindFramebuffer(gl.FRAMEBUFFER,f?f.fbo:null);gl.viewport(0,0,f?f.w:cvs.width,f?f.h:cvs.height);gl.drawArrays(gl.TRIANGLES,0,TRI);}
+function fbo(w,h){const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);for(const [k,v] of [[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.REPEAT],[gl.TEXTURE_WRAP_T,gl.REPEAT]])gl.texParameteri(gl.TEXTURE_2D,k,v);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA16F,w,h,0,gl.RGBA,gl.HALF_FLOAT,null);const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw Error('FBO');return{fbo:f,tex:t,w,h};}
+function tex32(w,h,depth,data){const t=own(gl.createTexture(),'deleteTexture'),tg=depth?gl.TEXTURE_2D_ARRAY:gl.TEXTURE_2D;gl.bindTexture(tg,t);for(const [k,v] of [[gl.TEXTURE_MIN_FILTER,gl.NEAREST],[gl.TEXTURE_MAG_FILTER,gl.NEAREST],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])gl.texParameteri(tg,k,v);if(depth)gl.texImage3D(tg,0,gl.RGBA32F,w,h,depth,0,gl.RGBA,gl.FLOAT,null);else gl.texImage2D(tg,0,gl.RGBA32F,w,h,0,gl.RGBA,gl.FLOAT,data||null);return t;}
+let spare,pDiff,pInit,pSplat,pVel,pDiv,pP,pGrad,pInd,pB,pJ,pShowJ,pBright,pBlur,pComp,pPt,pPartAdv,pFlow,pLine;
+let vao0,vaoP,vel,B,pres,div,Jf,tmp,partBuf,seedTex,stateTex,histTex,flowFBO,tf,vcur,bcur,pcur,pcurP;
+function start(){
+free.splice(0).forEach(f=>f());
+for(const p of SPEC)if(p[6])A[p[0]]=C[p[0]];
+const {G,NP,NS,SS}=A;
+HEAD='precision highp float;precision highp int;\n'+Object.entries(INTS).map(([n,v])=>`const int ${n}=${v};`).join('')+Object.entries({...FLOATS,TEXEL:1/G,HALF_G:G/2,LINE_STEP:LINE_CELLS/G}).map(([n,v])=>`const float ${n}=${v.toExponential()};`).join('')+'\n';
+[pInit,pSplat,pVel,pDiv,pP,pGrad,pInd,pB,pJ,pShowJ,pBright,pBlur,pComp]=[FS_INIT,FS_SPLAT,FS_VEL,FS_DIV,FS_P,FS_GRAD,FS_IND,FS_B,FS_J,FS_JSHOW,FS_BRIGHT,FS_BLUR,FS_COMP].map(f=>lp(VS,f));
+pDiff=lp(VS,FS_DIFF);pPt=lp(VS_PT,FS_PT);pPartAdv=lp(VS_PADV,FS_PT,['vP']);pFlow=lp(VS,FS_FLOW);pLine=lp(VS_LINE,FS_LINE);
+vao0=own(gl.createVertexArray(),'deleteVertexArray');vaoP=own(gl.createVertexArray(),'deleteVertexArray');
+const sim=()=>{const f=fbo(G,G);own(f.fbo,'deleteFramebuffer');own(f.tex,'deleteTexture');return f;};
+vel=[sim(),sim()];B=[sim(),sim()];pres=[sim(),sim()];div=sim();Jf=sim();tmp=sim();spare=[sim(),sim()];
+gl.bindVertexArray(vao0);gl.disable(gl.BLEND);
+for(const f of [...pres,div,Jf,tmp]){gl.bindFramebuffer(gl.FRAMEBUFFER,f.fbo);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);}
+gl.useProgram(pInit);UI(pInit,'mode',0);blit(pInit,vel[0]);blit(pInit,vel[1]);UI(pInit,'mode',1);blit(pInit,B[0]);blit(pInit,B[1]);
+const pt=new Float32Array(Math.max(1,NP)*XY);for(let i=0;i<pt.length;i++)pt[i]=Math.random();
+partBuf=[0,1].map(i=>{const b=own(gl.createBuffer(),'deleteBuffer');gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,i?pt.byteLength:pt,gl.DYNAMIC_COPY);return b;});
+gl.bindVertexArray(vaoP);gl.bindBuffer(gl.ARRAY_BUFFER,partBuf[0]);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,XY,gl.FLOAT,false,0,0);
+const sd=new Float32Array(NS*RGBA);for(let i=0;i<NS;i++){sd[RGBA*i]=Math.random();sd[RGBA*i+1]=Math.random();sd[RGBA*i+3]=1;}
+seedTex=tex32(NS,1,0,sd);stateTex=[tex32(NS,1),tex32(NS,1)];histTex=tex32(NS,1,SS);
+flowFBO=own(gl.createFramebuffer(),'deleteFramebuffer');gl.bindFramebuffer(gl.FRAMEBUFFER,flowFBO);gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.COLOR_ATTACHMENT1]);
+tf=own(gl.createTransformFeedback(),'deleteTransformFeedback');gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK,tf);gl.bindVertexArray(vao0);
+vcur=bcur=pcur=pcurP=0;}
+let SW=0,SH=0,scene=null,bloomA=null,bloomB=null;
+function del(f){gl.deleteFramebuffer(f.fbo);gl.deleteTexture(f.tex);}
+function resize(){if(scene){del(scene);del(bloomA);del(bloomB);}const d=Math.min(devicePixelRatio||1,DPR_MAX);SW=Math.max(1,Math.floor(innerWidth*d));SH=Math.max(1,Math.floor(innerHeight*d));cvs.width=SW;cvs.height=SH;scene=fbo(SW,SH);const w=Math.max(1,Math.floor(SW/BLOOM_DIV)),h=Math.max(1,Math.floor(SH/BLOOM_DIV));bloomA=fbo(w,h);bloomB=fbo(w,h);}
+resize();addEventListener('resize',resize);
+let px=0,py=0,has=false,down=false,moveX=0,moveY=0,smoothX=0,smoothY=0,last=performance.now();
+cvs.addEventListener('mousemove',e=>{const r=cvs.getBoundingClientRect(),x=(e.clientX-r.left)/r.width,y=1-(e.clientY-r.top)/r.height;if(has){moveX+=x-px;moveY+=y-py;}px=x;py=y;has=true;});
+cvs.addEventListener('mousedown',()=>down=true);addEventListener('mouseup',()=>down=false);
+cvs.addEventListener('mouseleave',()=>{has=false;down=false;moveX=moveY=0;});
+const PAL=[
+'8a3cc0 ff4f98 ffe49a',
+'40e6bf 4099ff 8c66f2 ff73cc',
+'4a5fd0 8a45c0 ff4f9a',
+'ff3030 ff8a20 ffe030 40d050 2090ff 8a40d0',
+'ff3f92 ff9ac8',
+'6a50c8 a480e8',
+'ffe878 ffb830',
+'ffa8d0 f06ab0',
+'e1464a ffeb8a',
+'b8e0f9 d8eefb',
+'69328f 8640b4 9be9d8',
+'2048e0 3c80ff 6a48d8',
+].map(p=>p.split(' '));
+const PAL_INIT=PAL.map(p=>[...p]);
+let pal=0,wheelAt=0;
+const load=k=>{try{return JSON.parse(localStorage.getItem(k));}catch{return null;}};
+const store=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v));}catch{}};
+const savePal=()=>store('mhd.pal',{list:PAL,sel:pal});
+const saved=load('mhd.pal');
+if(saved?.list?.length){PAL.splice(0,PAL.length,...saved.list);pal=Math.min(saved.sel||0,PAL.length-1);}
+const target=()=>Float32Array.from({length:STOPS*RGB},(_,j)=>parseInt(PAL[pal][(j/RGB|0)%PAL[pal].length].substr(j%RGB*2,2),HEX)/BYTE_MAX);
+let goal=target();const cur=goal.slice();
+const el=(tag,props,...kids)=>{const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e;};
+const byId=id=>document.getElementById(id),panel=byId('panel'),help=byId('help'),toast=byId('toast');
+const restartBtn=el('button',{className:'wide',textContent:'Restart (R)',onclick:()=>restart()});
+const markPending=()=>restartBtn.classList.toggle('pending',SPEC.some(p=>p[6]&&C[p[0]]!==A[p[0]]));
+function restart(){start();markPending();}
+for(const [key,def,min,max,step,floor,needs,hint] of SPEC){
+const name=el('b',{className:needs?'restart':'live',textContent:key}),top=el('div',{className:'top'},name),row=el('div',{className:'row'},top);
+if(typeof def==='boolean')top.append(el('input',{type:'checkbox',checked:def,onchange:e=>{C[key]=e.target.checked;}}));
+else{
+const toPos=v=>!floor?v:v<=min?0:Math.max(0,SLIDER_RES*Math.log(v/floor)/Math.log(max/floor));
+const fromPos=p=>!floor?p:p<=0?min:+(floor*(max/floor)**(p/SLIDER_RES)).toPrecision(3);
+const num=el('input',{type:'number',min,max,step:step||'any',value:def});
+const range=el('input',{type:'range',min:floor?0:min,max:floor?SLIDER_RES:max,step:floor?1:step,value:toPos(def)});
+const set=v=>{v=Math.min(max,Math.max(min,v));C[key]=step===1?Math.round(v):v;num.value=C[key];markPending();};
+range.oninput=()=>set(fromPos(+range.value));
+num.onchange=()=>{if(num.value!=='')set(+num.value);else num.value=C[key];range.value=toPos(C[key]);};
+top.append(num);row.append(range);}
+row.append(el('small',{textContent:hint}));panel.append(row);}
+const sel=el('select',{className:'wide',onchange:()=>{pal=+sel.value;applyPal();}});
+const sw=el('div',{id:'sw'});
+const hex=el('input',{className:'wide',onchange:()=>{const m=hex.value.match(/[0-9a-f]{6}/gi);if(m)PAL[pal]=m.slice(0,STOPS);applyPal();}});
+const button=(textContent,onclick)=>el('button',{textContent,onclick});
+function drawPal(){
+sel.replaceChildren(...PAL.map((_,i)=>el('option',{value:i,textContent:'Palette '+(i+1)})));sel.value=pal;
+sw.replaceChildren(...PAL[pal].map((c,i)=>el('span',{},
+el('input',{type:'color',value:'#'+c,oninput:e=>{PAL[pal][i]=e.target.value.slice(1);goal=target();hex.value=PAL[pal].join(' ');savePal();}}),
+button('×',()=>{if(PAL[pal].length>1){PAL[pal].splice(i,1);applyPal();}}))));
+hex.value=PAL[pal].join(' ');}
+function applyPal(){goal=target();drawPal();savePal();}
+panel.append(el('div',{className:'row'},el('b',{className:'live',textContent:'PALETTE'}),sel,sw,hex,
+el('small',{textContent:'Pick, add, remove or paste hex colors'}),
+button('+ color',()=>{if(PAL[pal].length<STOPS){PAL[pal].push(PAL[pal].at(-1));applyPal();}}),
+button('New',()=>{PAL.push([...PAL[pal]]);pal=PAL.length-1;applyPal();}),
+button('Delete',()=>{if(PAL.length>1){PAL.splice(pal,1);pal%=PAL.length;applyPal();}}),
+button('Reset all',()=>{PAL.splice(0,PAL.length,...PAL_INIT.map(p=>[...p]));pal=0;applyPal();})),restartBtn);
+drawPal();
+toast.hidden=!!load('mhd.hintsSeen');
+addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey||e.repeat)return;
+const act={KeyP:()=>{panel.hidden=!panel.hidden;},KeyR:restart,KeyH:()=>{help.hidden=!help.hidden;toast.hidden=true;store('mhd.hintsSeen',true);}}[e.code];
+if(act){e.preventDefault();act();}});
+cvs.addEventListener('wheel',e=>{e.preventDefault();if(!e.deltaY||e.timeStamp-wheelAt<WHEEL_MS)return;wheelAt=e.timeStamp;pal=(pal+Math.sign(e.deltaY)+PAL.length)%PAL.length;applyPal();},{passive:false});
+function diffuse(f,c,a){
+const n=a>0?Math.min(C.DIT,Math.ceil(Math.log(DIFF_TOL)/Math.log(4*a/(1+4*a)))):0;
+if(!n)return c;
+let x=f[c];gl.useProgram(pDiff);UI(pDiff,'xT',0);UI(pDiff,'sT',1);U1(pDiff,'a',a);tx(1,f[c].tex);
+for(let i=0;i<n;i++){tx(0,x.tex);x=spare[i%2];blit(pDiff,x);}
+const j=(n-1)%2;[f[1-c],spare[j]]=[spare[j],f[1-c]];return 1-c;}
+function frame(t){const {G,NP,NS,SS}=A,{SUB,PIT}=C;const raw=Math.min(DT_MAX,Math.max(DT_MIN,(t-last)/MS_PER_S));last=t;
+for(let i=0;i<cur.length;i++)cur[i]+=(goal[i]-cur[i])*PAL_EASE;
+const gain=C.SPLAT_F*(down?C.DOWN_BOOST:1),dx=moveX*gain,dy=moveY*gain;moveX=moveY=0;const k=1-Math.exp(-raw*SMOOTH_RATE);smoothX+=(dx-smoothX)*k;smoothY+=(dy-smoothY)*k;
+const act=Math.hypot(smoothX,smoothY)>ACT_EPS,dt=raw/SUB;
+for(let s=0;s<SUB;s++){
+if(act){gl.useProgram(pSplat);tx(0,vel[vcur].tex);UI(pSplat,'uT',0);U2(pSplat,'pt',px,py);U2(pSplat,'del',smoothX/SUB,smoothY/SUB);U1(pSplat,'r',C.SPLAT_CELLS/G);U1(pSplat,'asp',cvs.width/cvs.height);blit(pSplat,vel[1-vcur]);vcur=1-vcur;}
+gl.useProgram(pJ);tx(0,B[bcur].tex);UI(pJ,'bT',0);blit(pJ,Jf);
+gl.useProgram(pVel);tx(0,vel[vcur].tex);tx(1,B[bcur].tex);tx(2,Jf.tex);UI(pVel,'uT',0);UI(pVel,'bT',1);UI(pVel,'jT',2);U1(pVel,'dt',dt);U1(pVel,'lorentz',C.SIG/G);blit(pVel,vel[1-vcur]);vcur=diffuse(vel,1-vcur,dt*C.NU*G*G);
+gl.useProgram(pDiv);tx(0,vel[vcur].tex);UI(pDiv,'uT',0);blit(pDiv,div);
+for(let i=0;i<PIT;i++){gl.useProgram(pP);tx(0,pres[pcur].tex);tx(1,div.tex);UI(pP,'pT',0);UI(pP,'dT',1);blit(pP,pres[1-pcur]);pcur=1-pcur;}
+gl.useProgram(pGrad);tx(0,vel[vcur].tex);tx(1,pres[pcur].tex);UI(pGrad,'uT',0);UI(pGrad,'pT',1);blit(pGrad,vel[1-vcur]);vcur=1-vcur;
+gl.useProgram(pInd);tx(0,vel[vcur].tex);tx(1,B[bcur].tex);UI(pInd,'uT',0);UI(pInd,'bT',1);blit(pInd,tmp);
+gl.useProgram(pB);tx(0,B[bcur].tex);tx(1,vel[vcur].tex);tx(2,tmp.tex);UI(pB,'bT',0);UI(pB,'uT',1);UI(pB,'iT',2);U1(pB,'dt',dt);blit(pB,B[1-bcur]);bcur=diffuse(B,1-bcur,dt*C.ETA*G*G);}
+gl.useProgram(pJ);tx(0,B[bcur].tex);UI(pJ,'bT',0);blit(pJ,Jf);
+gl.enable(gl.RASTERIZER_DISCARD);
+gl.useProgram(pPartAdv);tx(0,vel[vcur].tex);UI(pPartAdv,'uT',0);U1(pPartAdv,'dt',raw);
+gl.bindVertexArray(vaoP);gl.bindBuffer(gl.ARRAY_BUFFER,partBuf[pcurP]);gl.vertexAttribPointer(0,XY,gl.FLOAT,false,0,0);
+gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER,0,partBuf[1-pcurP]);
+gl.beginTransformFeedback(gl.POINTS);gl.drawArrays(gl.POINTS,0,NP);gl.endTransformFeedback();pcurP=1-pcurP;
+gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER,0,null);
+gl.disable(gl.RASTERIZER_DISCARD);
+gl.disable(gl.BLEND);
+gl.useProgram(pFlow);UI(pFlow,'sT',0);UI(pFlow,'bT',1);tx(1,B[bcur].tex);gl.bindVertexArray(vao0);gl.bindFramebuffer(gl.FRAMEBUFFER,flowFBO);
+let sb=0;
+for(let i=0;i<SS;i++){
+gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,stateTex[1-sb],0);
+gl.framebufferTextureLayer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT1,histTex,0,i);
+tx(0,i?stateTex[sb]:seedTex);
+gl.viewport(0,0,NS,1);gl.drawArrays(gl.TRIANGLES,0,TRI);
+sb=1-sb;}
+gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);gl.bindVertexArray(vao0);
+gl.bindFramebuffer(gl.FRAMEBUFFER,scene.fbo);gl.viewport(0,0,scene.w,scene.h);gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+if(!C.LINES_ONLY){
+gl.useProgram(pShowJ);tx(0,Jf.tex);UI(pShowJ,'jT',0);U1(pShowJ,'t',t/MS_PER_S);gl.uniform3fv(L(pShowJ,'k'),cur);blit(pShowJ,scene);
+gl.useProgram(pPt);gl.bindVertexArray(vaoP);gl.bindBuffer(gl.ARRAY_BUFFER,partBuf[pcurP]);gl.vertexAttribPointer(0,XY,gl.FLOAT,false,0,0);gl.drawArrays(gl.POINTS,0,NP);
+}
+gl.useProgram(pLine);U1(pLine,'t',performance.now()/MS_PER_S);gl.uniform3fv(L(pLine,'k'),cur);UI(pLine,'hT',0);gl.bindVertexArray(vao0);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D_ARRAY,histTex);gl.drawArraysInstanced(gl.LINE_STRIP,0,SS,NS);gl.bindTexture(gl.TEXTURE_2D_ARRAY,null);
+gl.disable(gl.BLEND);
+if(C.LINES_ONLY){
+gl.bindFramebuffer(gl.FRAMEBUFFER,bloomA.fbo);gl.viewport(0,0,bloomA.w,bloomA.h);gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+}else{
+gl.useProgram(pBright);tx(0,scene.tex);UI(pBright,'sT',0);blit(pBright,bloomA);
+gl.useProgram(pBlur);tx(0,bloomA.tex);UI(pBlur,'sT',0);U2(pBlur,'dir',1/bloomA.w,0);blit(pBlur,bloomB);
+tx(0,bloomB.tex);U2(pBlur,'dir',0,1/bloomA.h);blit(pBlur,bloomA);
+}
+gl.useProgram(pComp);tx(0,scene.tex);tx(1,bloomA.tex);UI(pComp,'sT',0);UI(pComp,'bT',1);blit(pComp,null);
+requestAnimationFrame(frame);}
+start();requestAnimationFrame(frame);
+</script></body></html>
